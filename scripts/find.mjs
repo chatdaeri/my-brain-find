@@ -1,4 +1,4 @@
-// my-brain 도구 3판 (2026-12-15). 세컨브레인에서 찾기와, 스킬이 셸(bash · PowerShell) 대신 쓰는 작은 명령.
+// my-brain 도구 4판 (2026-12-18). 세컨브레인에서 찾기와, 스킬이 셸(bash · PowerShell) 대신 쓰는 작은 명령.
 // 읽기만 한다. 파일을 쓰지 않고 인터넷에 연결하지 않는다.
 import { createReadStream } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
@@ -7,14 +7,29 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 const M_core_js = (() => {
 // 문서 · 파일 속성 · 목록을 읽고, 고친 곳만 바꾸는 규칙. 화면과 컴퓨터 파일을 모르므로 node로 그대로 시험한다.
-const KINDS = ['메일', '일정', '메신저', '저장소', '문서', '컨텍스트', '파일'];
+/** 자료는 이 다섯 가지 중 꼭 하나다. 문서에 적지 않고 놓인 자리로 정한다(kindOf) */
+const KINDS = ['외부데이터', '자료-폴더', '자료-파일', '컨텍스트', '지침'];
+/** 뷰의 '데이터': 전체 = 다섯 종류 모두, 외부데이터 = 받아 온 것, 파일 = 자료-폴더 + 자료-파일 */
+const TARGETS = { 전체: KINDS, 외부데이터: ['외부데이터'], 파일: ['자료-폴더', '자료-파일'] };
+/** 외부데이터가 온 곳 */
+const SOURCES = ['메일', '일정', '메신저', '저장소'];
+/** 폴더째 한 건으로 보는 것 */
+const BUNDLES = ['스킬', '코드', 'HTML'];
+/** 커넥터로 받은 것 = 외부데이터, 스킬 · 코드 · HTML 폴더 = 자료-폴더, AI가 따르는 글 = 지침, 나를 설명하는 글 = 컨텍스트, 나머지 = 자료-파일 */
+const kindOf = (path, written = '', bundle = '') => ['AGENTS.md', '목록.yaml'].includes(path) ? '지침' : path.startsWith('외부데이터/') ? '외부데이터' : bundle ? '자료-폴더' : written === '컨텍스트' ? '컨텍스트' : '자료-파일';
+/** 3판까지는 종류에 "메일" · "스킬"처럼 적었다. 그때 저장한 뷰와 찾기 조건을 지금 이름으로 바꾼다 */
+function filterNow(filter = {}) {
+  const was = filter.종류 ?? [], old = v => SOURCES.includes(v) ? '외부데이터' : BUNDLES.includes(v) ? '자료-폴더' : ['문서', '파일'].includes(v) ? '자료-파일' : v;
+  if (was.every(v => old(v) === v)) return filter; const { 종류: _, ...rest } = filter;
+  return was.every(v => SOURCES.includes(v)) ? { ...rest, 출처: was } : was.every(v => BUNDLES.includes(v)) ? { ...rest, 형식: was } : { ...rest, 종류: [...new Set(was.map(old))] };
+}
 const STATUSES = ['진행 중', '보류', '완료'];
 /** 맞는 프로젝트가 없는 자료가 가는 곳 */
 const ETC = '기타';
 /** 여러 개를 적는 칸 */
 const MANY = ['프로젝트', '고객', '태그', '링크', '확인할 곳'];
 /** AI가 고르는 칸. 내가 정한 값(설정/고친것.json)과 같을 때만 검정이고 나머지는 회색이다 */
-const AI_FIELDS = { 문서: ['프로젝트', '고객', '요약', '링크'], 파일: ['프로젝트', '고객', '요약', '태그'], 프로젝트: ['상태', '시작일', '종료일', '고객', '다음 할 일', '요약'] };
+const AI_FIELDS = { 문서: ['프로젝트', '고객', '요약', '링크'], 파일: ['프로젝트', '고객', '요약', '태그'], 지침: [], 프로젝트: ['상태', '시작일', '종료일', '고객', '다음 할 일', '요약'], 뷰: ['요약'] };
 
 const pad = n => String(n).padStart(2, '0');
 const dayOf = value => { const d = new Date(value); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
@@ -27,7 +42,7 @@ const same = (a, b) => asList(a).join('\n') === asList(b).join('\n');
 
 /* ── 문서 한 장: 맨 위 속성(YAML) + 본문 ── */
 const HEAD = /^﻿?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
-const PLAIN = /^(\d{4}-\d{2}-\d{2}( \d{2}:\d{2})?|메일|일정|메신저|저장소|문서|컨텍스트)$/;
+const PLAIN = /^(\d{4}-\d{2}-\d{2}( \d{2}:\d{2})?|메일|일정|메신저|저장소|문서|컨텍스트|외부데이터|자료-파일|자료-폴더|지침)$/;
 /** 글자 값은 따옴표로 감싼다. 감싸지 않으면 " #" 뒤가 메모로 읽혀 제목이 잘린다 */
 const yamlValue = v => Array.isArray(v) ? `[${asList(v).map(x => JSON.stringify(x)).join(', ')}]` : (s => !s || PLAIN.test(s) ? s : JSON.stringify(s))(oneLine(v));
 function readValue(raw) {
@@ -60,6 +75,8 @@ function patchDoc(text, changes) {
   }
   return `---\n${lines.join('\n')}\n---\n${m ? text.slice(m[0].length) : `\n${text}`}`;
 }
+/** 속성만 YAML 글로. 화면에서 그대로 고칠 때 쓴다 */
+const toYaml = (fields, keys) => keys.map(k => `${k}: ${yamlValue(MANY.includes(k) ? asList(fields[k]) : fields[k])}`.trimEnd()).join('\n');
 function replaceBody(text, body) { const m = HEAD.exec(text); return `${m ? `${m[0].trimEnd()}\n\n` : ''}${body.trim()}\n`; }
 
 /* ── 파일속성.jsonl: 파일마다 한 줄 ── */
@@ -72,6 +89,39 @@ function patchFiles(text, path, changes) {
   while (lines.length && !lines.at(-1).trim()) lines.pop();
   if (!found && changes) lines.push(JSON.stringify({ 경로: path, ...changes }));
   return lines.length ? `${lines.join('\n')}\n` : '';
+}
+
+/* ── 폴더째 한 건: 스킬 · 코드베이스 · HTML 묶음은 안의 파일을 하나씩 보지 않고 폴더 한 줄로 본다 ── */
+const CODE = /\.(m?js|cjs|jsx|tsx?|py|rb|go|rs|java|kt|swift|php|sh|vue|svelte)$/i, CODE_MARK = /^(package\.json|pyproject\.toml|requirements\.txt|cargo\.toml|go\.mod|composer\.json|\.git)$/i;
+const PART = /\.(css|m?js|woff2?|ttf|otf|png|jpe?g|gif|webp|svg|mp4|webm|mp3|json)$/i, PART_DIR = /^(assets?|images?|img|css|js|fonts?|static|media|public)$/i, PAPER = /\.(pdf|docx?|pptx?|xlsx?|hwpx?|md|txt|csv)$/i;
+/** 폴더 바로 안의 이름들만 보고 정한다. files · dirs = 이름 목록, skillDirs = skills/ 안에 SKILL.md가 있는 폴더가 있는지. 묶음이 아니면 빈 글 */
+function bundleKind(files, dirs = [], skillDirs = false) {
+  if (files.includes('SKILL.md') || skillDirs) return '스킬';
+  const code = files.filter(f => CODE.test(f)).length; if ([...files, ...dirs].some(f => CODE_MARK.test(f)) || code >= 2 && code * 2 >= files.length) return '코드';
+  if (!files.some(f => /\.html?$/i.test(f))) return '';
+  // 이름이 index.html이면 묶음. 아니면 함께 쓰는 그림 · 글꼴이 있고 다른 문서가 섞여 있지 않을 때만
+  return files.some(f => /^index\.html?$/i.test(f)) || (files.some(f => PART.test(f)) || dirs.some(d => PART_DIR.test(d))) && !files.some(f => PAPER.test(f) && !/^readme/i.test(f)) ? 'HTML' : '';
+}
+/** 사람이 '폴더로 인덱싱'으로 묶은 폴더들. 파일속성.jsonl의 그 폴더 줄에 "폴더만": true로 적는다 */
+const FOLDED = '폴더만';
+const foldedIn = rows => new Set(rows.filter(r => r[FOLDED] === true).map(r => r.경로));
+/** 그 줄에 속성이 하나라도 적혀 있는지 */
+const hasFields = row => !!row && Object.keys(row).some(k => ![FOLDED, '경로'].includes(k));
+/** 폴더를 걸어가며 쓰는 판정: 저절로 묶이는 폴더면 그 형식, 사람이 묶은 폴더면 파일 모음 */
+const foldKind = (path, folded, ...names) => bundleKind(...names) || (folded.has(path) ? '파일 모음' : '');
+/** 고른 자료들이 함께 든 가장 안쪽 폴더. 파일/ 바로 아래뿐이면 첫 자료의 폴더, 그것도 없으면 빈 글 */
+function folderFor(paths) {
+  const up = p => p.split('/').slice(0, -1), all = paths.filter(p => p.startsWith('파일/')).map(up); if (!all.length) return '';
+  const same = all.reduce((a, b) => a.slice(0, a.findIndex((v, i) => v !== b[i]) < 0 ? a.length : a.findIndex((v, i) => v !== b[i]))), best = same.length > 1 ? same : all.find(p => p.length > 1) ?? []; return best.join('/');
+}
+/** 묶음을 소개하는 글 */
+const coverOf = files => ['SKILL.md', 'README.md', 'readme.md', 'index.html'].find(n => files.includes(n)) ?? files.find(f => /\.html?$/i.test(f)) ?? '';
+/** 묶음 폴더에 아직 속성 줄이 없으면 안의 파일에 적어 둔 속성을 모아 쓴다 */
+function bundleFields(rows, path) {
+  const own = rows.find(r => r.경로 === path); if (own) return own;
+  const inner = rows.filter(r => r.경로.startsWith(`${path}/`)); if (!inner.length) return null;
+  const all = k => [...new Set(inner.flatMap(r => asList(r[k])))], days = k => inner.map(r => oneLine(r[k])).filter(Boolean).sort(), projects = all('프로젝트');
+  return { 경로: path, 날짜: days('날짜')[0] ?? '', 수정일: days('수정일').at(-1) ?? '', 프로젝트: projects.length > 1 ? projects.filter(v => v !== ETC) : projects, 고객: all('고객'), 요약: '', 태그: all('태그').slice(0, 3), 물려받음: true };
 }
 
 /* ── 목록.yaml: 프로젝트 · 고객. 문서의 프로젝트 · 고객은 여기 있는 이름에서 고른다 ──
@@ -200,14 +250,15 @@ function bulkValue(field, now, { add = [], remove = [] }) {
   if (next.length > 1) next = next.filter(v => v !== ETC); return next.length ? next : [ETC];
 }
 
-return { KINDS, STATUSES, ETC, MANY, AI_FIELDS, dayOf, timeOf, addDays, oneLine, asList, fit, same, parseDoc, patchDoc, replaceBody, parseFiles, patchFiles, LISTS, parseLists, patchList, renamedIn, customersOf, grayValues, valuesOf, filterDocs, groupDocs, troubles, waitingIn, gotUntil, PERIODS, inPeriod, bulkValue };
+return { KINDS, TARGETS, SOURCES, BUNDLES, kindOf, filterNow, STATUSES, ETC, MANY, AI_FIELDS, dayOf, timeOf, addDays, oneLine, asList, fit, same, parseDoc, patchDoc, toYaml, replaceBody, parseFiles, patchFiles, bundleKind, FOLDED, foldedIn, hasFields, foldKind, folderFor, coverOf, bundleFields, LISTS, parseLists, patchList, renamedIn, customersOf, grayValues, valuesOf, filterDocs, groupDocs, troubles, waitingIn, gotUntil, PERIODS, inPeriod, bulkValue };
 })();
-const { parseDoc, parseFiles, parseLists, asList, oneLine, inPeriod, dayOf } = M_core_js;
+const { parseDoc, parseFiles, parseLists, asList, oneLine, inPeriod, dayOf, PERIODS, bundleFields, coverOf, filterDocs, filterNow, foldedIn, foldKind, hasFields, kindOf, SOURCES, TARGETS } = M_core_js;
 
-const VERSION = 3;
+const VERSION = 4;
 const HELP = `쓰는 법
   node find.mjs 맥락 "<질문 그대로>"
-  node find.mjs 찾기 [낱말 …] [프로젝트=…] [고객=…] [종류=메일|일정|메신저|저장소|문서|컨텍스트|파일] [태그=…] [기간=2026-12 | 2026-12-01~2026-12-14 | 이번 주 | 이번 달 | 지난 달 | 최근 30일] [--limit=20]
+  node find.mjs 찾기 [낱말 …] [프로젝트=…] [고객=…] [종류=외부데이터|자료-폴더|자료-파일|컨텍스트|지침] [출처=메일|일정|메신저|저장소] [형식=스킬|코드|HTML] [태그=…] [뷰=저장한 뷰 이름] [기간=2026-12 | 2026-12-01~2026-12-14 | 이번 주 | 이번 달 | 지난 달 | 최근 30일] [--limit=20]
+  node find.mjs 새파일                속성이 없는 새 파일. 스킬 · 코드 · HTML 묶음은 폴더 한 줄로 나온다
   node find.mjs 시각                  지금 시각(2026-12-15 09:00)
   node find.mjs 시간대                이 컴퓨터의 시간대(Asia/Seoul)
   node find.mjs 수정일 "<파일>"        파일이 고쳐진 날(2026-12-15)
@@ -229,19 +280,31 @@ async function findRoot() {
   if (at && await exists(join(at, 'brain'))) return join(at, 'brain');
   return stop('세컨브레인 폴더를 찾지 못했습니다. "세컨브레인 만들어줘"라고 말해 주세요.');
 }
-async function walk(root, dir, out = []) {
-  for (const e of await readdir(join(root, dir), { withFileTypes: true }).catch(() => [])) {
-    if (e.name.startsWith('.')) continue;
-    if (e.isDirectory()) await walk(root, `${dir}/${e.name}`, out); else if (/\.md$/i.test(e.name)) out.push(`${dir}/${e.name}`);
+/** 글(.md)과 폴더째 넣은 것(스킬 · 코드 · HTML 묶음, 사람이 묶은 폴더)을 모은다. 묶음은 폴더 한 건으로 보고 안의 파일을 따로 세지 않는다. all이면 다른 파일도 모은다 */
+async function walk(root, dir, all = false, folded = new Set(), out = { docs: [], files: [], bundles: [] }, deep = 0) {
+  const list = await readdir(join(root, dir), { withFileTypes: true }).catch(() => []), names = list.filter(e => e.isFile() && !e.name.startsWith('.')).map(e => nfc(e.name)), dirs = list.filter(e => e.isDirectory()).map(e => nfc(e.name));
+  if (deep && !dir.startsWith('외부데이터')) {
+    const inner = dirs.includes('skills') ? (await readdir(join(root, dir, 'skills'), { withFileTypes: true }).catch(() => [])).filter(e => e.isDirectory()).slice(0, 30) : [], skill = (await Promise.all(inner.map(e => exists(join(root, dir, 'skills', e.name, 'SKILL.md'))))).some(Boolean), kind = foldKind(nfc(dir), folded, names, dirs, skill);
+    if (kind) { out.bundles.push({ path: nfc(dir), kind, cover: coverOf(names), inside: [...names, ...dirs.filter(d => !d.startsWith('.') && d !== 'node_modules').map(d => `${d}/`)] }); return out; }
+  }
+  for (const e of list) {
+    if (e.name.startsWith('.') || ['desktop.ini', 'Thumbs.db'].includes(e.name)) continue;
+    if (e.isDirectory()) await walk(root, `${dir}/${e.name}`, all, folded, out, deep + 1); else if (/\.md$/i.test(e.name)) out.docs.push(`${dir}/${e.name}`); else if (all) out.files.push(nfc(`${dir}/${e.name}`));
   }
   return out;
 }
 async function load(root) {
-  const paths = [...await walk(root, '외부데이터'), ...await walk(root, '파일')], items = [];
-  for (let i = 0; i < paths.length; i += 64) items.push(...await Promise.all(paths.slice(i, i + 64).map(async p => { const { fields, body } = parseDoc(await read(join(root, p))); return { path: nfc(p), fields, body }; })));
-  for (const f of parseFiles(await read(join(root, '파일속성.jsonl')))) items.push({ path: f.경로, fields: { ...f, 종류: '파일', 제목: f.경로.split('/').pop() }, body: '' });
+  const rows = parseFiles(await read(join(root, '파일속성.jsonl'))), [outer, own] = [await walk(root, '외부데이터'), await walk(root, '파일', false, foldedIn(rows))], paths = [...outer.docs, ...own.docs], items = [];
+  for (let i = 0; i < paths.length; i += 64) items.push(...await Promise.all(paths.slice(i, i + 64).map(async p => { const { fields, body } = parseDoc(await read(join(root, p))), path = nfc(p), 종류 = kindOf(path, fields.종류), was = fields.출처 || fields.종류; return { path, fields: { ...fields, 종류, ...(종류 === '외부데이터' ? { 출처: SOURCES.includes(was) ? was : oneLine(fields.출처) } : {}) }, body }; })));
+  for (const [path, at] of [['AGENTS.md', join(root, '..', 'AGENTS.md')], ['목록.yaml', join(root, '목록.yaml')]]) { const s = await stat(at).catch(() => null); if (s) items.push({ path, fields: { 종류: kindOf(path), 제목: path, 날짜: dayOf(s.mtimeMs), 수정일: dayOf(s.mtimeMs) }, body: await read(at) }); }
+  for (const b of own.bundles) items.push({ path: b.path, fields: { ...bundleFields(rows, b.path), 종류: kindOf(b.path, '', b.kind), 형식: b.kind, 제목: b.path.split('/').pop() }, body: `${/\.md$/i.test(b.cover) ? parseDoc(await read(join(root, b.path, b.cover))).body : ''}\n${b.inside.join(' ')}` });
+  for (const f of rows) if (!own.bundles.some(b => f.경로 === b.path || f.경로.startsWith(`${b.path}/`))) items.push({ path: f.경로, fields: { ...f, 종류: kindOf(f.경로), 제목: f.경로.split('/').pop() }, body: '' });
   return items;
 }
+/** 대시보드에서 저장한 뷰 */
+const loadViews = async root => { try { const v = JSON.parse(await read(join(root, '설정/뷰.json'))).뷰; return Array.isArray(v) ? v.filter(x => oneLine(x?.이름)).map(x => ({ ...x, 거르기: filterNow(x.거르기) })) : []; } catch { return []; } };
+const inView = (items, v) => filterDocs(items.filter(i => (TARGETS[v.데이터] ?? TARGETS.전체).includes(i.fields.종류)), v.거르기 ?? {}).filter(i => !PERIODS.includes(v.기간) || inPeriod(i.fields.날짜, v.기간, dayOf(Date.now())));
+const viewText = v => [v.데이터 && v.데이터 !== '전체' && `데이터: ${v.데이터}`, ...Object.entries(v.거르기 ?? {}).filter(([, x]) => asList(x).length || x?.includes?.('')).map(([k, x]) => `${k}: ${x.map(y => y || '(비어 있음)').join(', ')}`), v.기간 && `기간: ${v.기간}`].filter(Boolean).join(' · ') || '모든 자료';
 
 const dayText = i => oneLine(i.fields.날짜);
 function when(day, period) {
@@ -267,7 +330,7 @@ function search(items, words, conds, need = words.length) {
 const short = (s, n) => s.length > n ? `${s.slice(0, n)}…` : s;
 function line(i) {
   const f = i.fields, sum = oneLine(f.요약), state = oneLine(f.상태);
-  return `${dayText(i) || '날짜 없음'} · ${oneLine(f.종류) || '글'}${state ? `(${state})` : ''} · ${i.path}${sum ? ` — ${short(sum, 80)}` : ''}${i.tier === 3 ? ' [본문에서 찾음]' : ''}`;
+  return `${dayText(i) || '날짜 없음'} · ${oneLine(f.종류)}${f.출처 || f.형식 ? `(${oneLine(f.출처 || f.형식)})` : ''}${state ? `(${state})` : ''} · ${i.path}${sum ? ` — ${short(sum, 80)}` : ''}${i.tier === 3 ? ' [본문에서 찾음]' : ''}`;
 }
 function show(hits, limit, title = '') {
   say(`${title}${hits.length}건${hits.length > limit ? ` 중 ${limit}건만(더 보기 --limit=${Math.min(hits.length, limit * 5)})` : ''}`);
@@ -276,12 +339,19 @@ function show(hits, limit, title = '') {
 
 const STOP = new Set(['관련', '확인', '정리', '현황', '상황', '어떻게', '어떤', '뭐야', '뭐', '있어', '찾아', '내용', '최근', '요약', '진행', '알려', '자료', '문서', '파일', '어디', '언제', '보여', '지금', '우리', '대해', '이번', '지난', '있지', '있나', '만든', '됐지', '됐나', '어디까지', '무슨', '얘기', '마지막', '전부', '모두']);
 const stem = w => w.replace(/[?!.,"'“”‘’]/g, '').replace(/(에서|에게|으로|이랑|했어|됐어|해줘|은|는|이|가|을|를|의|에|과|와|랑|도|로|줘)$/, '');
-function context(items, lists, question, limit) {
+function context(items, lists, question, limit, views = []) {
   const q = bare(question), words = [...new Set(question.split(/\s+/).map(stem).map(w => w.toLowerCase()).filter(w => w.length >= 2 && !STOP.has(w)))];
   /** 2 = 이름 전체가 질문에 있음, 1 = 이름의 낱말 2개 이상이나 첫 낱말(3자 이상)이 질문에 있음 */
   const score = name => { const b = bare(name); if (b.length >= 2 && q.includes(b)) return 2; const parts = oneLine(name).split(/[\s·\-_]+/).filter(p => p.length >= 2); return parts.length > 1 && (parts.filter(p => q.includes(bare(p))).length >= 2 || (bare(parts[0]).length >= 3 && q.includes(bare(parts[0])))) ? 1 : 0; };
   const best = rows => { const s = rows.map(r => [r, score(r.이름)]), top = Math.max(0, ...s.map(x => x[1])); return top ? s.filter(x => x[1] === top).map(x => x[0]) : []; };
-  const projects = best(lists.프로젝트), customers = best(lists.고객), shown = new Set(), used = [...projects, ...customers].map(r => bare(r.이름)).join(' ');
+  const projects = best(lists.프로젝트), customers = best(lists.고객), seen = best(views), shown = new Set(), used = [...projects, ...customers, ...seen].map(r => bare(r.이름)).join(' ');
+  // 저장한 뷰의 이름이 질문에 있으면 그 뷰의 요약과 자료를 맨 앞에
+  for (const v of seen) {
+    const all = inView(items, v).sort((a, b) => dayText(b).localeCompare(dayText(a))); all.slice(0, limit).forEach(h => shown.add(h.path));
+    say(`# 뷰: ${v.이름}\n${viewText(v)}`); if (v.요약) say(`요약${v['요약 갱신'] ? `(${v['요약 갱신']} 갱신)` : ''}:\n${v.요약.split('\n').map(l => `  ${l}`).join('\n')}`);
+    say(`전체 ${all.length}건${all.length > limit ? ` · 전부 보기: 찾기 "뷰=${v.이름}" --limit=${all.length}` : ''}`); for (const h of all.slice(0, limit)) say(line(h)); say('');
+  }
+  if (!seen.length && /(^|\s)뷰/.test(question) && views.length) say(`질문과 이름이 맞는 뷰가 없음 · 있는 뷰: ${views.map(v => v.이름).join(', ')}\n`);
   for (const [field, rows] of [['프로젝트', projects], ['고객', customers]]) for (const r of rows) {
     say(`# ${field}: ${r.이름}`);
     const info = Object.entries(r).filter(([k, v]) => !['이름', '메일 주소', '요약', '요약 갱신'].includes(k) && asList(v).length).map(([k, v]) => `${k}: ${asList(v).join(', ')}`).join(' · '); if (info) say(info);
@@ -312,6 +382,12 @@ const TOOLS = {
   시간대: async () => say(Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'),
   수정일: async ([p]) => { if (!p) stop(HELP); say(ymd((await need(p)).mtime)); },
   같은지: async ([a, b]) => { if (!a || !b) stop(HELP); const [x, y] = await Promise.all([need(a), need(b)]); say(x.size === y.size && await hash(a) === await hash(b) ? '같음' : '다름'); },
+  새파일: async () => {
+    const root = await findRoot(), rows = parseFiles(await read(join(root, '파일속성.jsonl'))), own = await walk(root, '파일', true, foldedIn(rows)), has = new Set(rows.map(r => r.경로)); let gone = []; try { gone = JSON.parse(await read(join(root, '설정/고친것.json'))).버린것 ?? []; } catch { /* 없음 */ }
+    const docs = []; for (const p of own.docs) if (!parseDoc(await read(join(root, p))).fields.종류) docs.push(nfc(p));
+    const list = [...docs.map(p => `글 · ${p}`), ...own.files.filter(p => !has.has(p)).map(p => `파일 · ${p}`), ...own.bundles.filter(b => !hasFields(bundleFields(rows, b.path))).map(b => `${b.kind} 폴더 · ${b.path}${b.cover ? ` · 먼저 읽을 글 ${b.cover}` : ''}`)].filter(l => !gone.some(g => l.split(' · ').includes(nfc(g))));
+    say(`폴더: ${nfc(root)}\n${list.length}건`); for (const l of list) say(l);
+  },
   판: async () => say(`my-brain 도구 ${VERSION}판`)
 };
 
@@ -321,15 +397,17 @@ if (Object.hasOwn(TOOLS, command)) return TOOLS[command](args);
 if (!['맥락', '찾기'].includes(command)) stop(HELP);
 const conds = [], rest = []; let limit = command === '맥락' ? 10 : 20;
 for (const a of args) {
-  const c = /^(프로젝트|고객|종류|태그|기간)=(.*)$/s.exec(a), n = /^--limit=(\d+)$/.exec(a);
-  if (c) { if (c[2].trim()) conds.push([c[1], c[2].trim()]); } else if (n) limit = Math.max(1, Number(n[1])); else if (a.startsWith('--')) stop(`모르는 옵션: ${a}\n${HELP}`); else rest.push(a);
+  const c = /^(프로젝트|고객|종류|출처|형식|태그|기간|뷰)=(.*)$/s.exec(a), n = /^--limit=(\d+)$/.exec(a);
+  if (c) { const v = c[2].trim(); if (v) conds.push(...(c[1] === '종류' ? Object.entries(filterNow({ 종류: [v] })).map(([k, [x]]) => [k, x]) : [[c[1], v]])); } else if (n) limit = Math.max(1, Number(n[1])); else if (a.startsWith('--')) stop(`모르는 옵션: ${a}\n${HELP}`); else rest.push(a);
 }
 const period = conds.find(([k]) => k === '기간'); if (period && !PERIOD.test(period[1])) stop(`기간을 읽지 못했습니다: ${period[1]}\n${HELP}`);
 if (!rest.join('').trim() && (command === '맥락' || !conds.length)) stop(HELP);
-const root = await findRoot(), items = await load(root), lists = parseLists(await read(join(root, '목록.yaml')));
+const root = await findRoot(), views = await loadViews(root), lists = parseLists(await read(join(root, '목록.yaml'))); let items = await load(root);
 say(`폴더: ${nfc(root)}`);
-if (command === '맥락') context(items, lists, rest.join(' '), limit);
+if (command === '맥락') context(items, lists, rest.join(' '), limit, views);
 else {
+  const at = conds.findIndex(([k]) => k === '뷰');
+  if (at >= 0) { const [, name] = conds.splice(at, 1)[0], v = views.find(x => bare(x.이름) === bare(name)); if (!v) stop(`저장한 뷰에 없음: ${name} · 있는 뷰: ${views.map(x => x.이름).join(', ') || '없음'}`); items = inView(items, v); say(`뷰: ${v.이름} · ${viewText(v)}`); }
   // 목록에 없는 이름이면 0건의 까닭을 알려 준다
   for (const [k, v] of conds) if (lists[k] && !lists[k].some(r => bare(r.이름) === bare(v))) say(`목록.yaml에 없는 ${k}: ${v} · 있는 이름: ${lists[k].map(r => r.이름).join(', ')}`);
   show(search(items, rest.join(' ').toLowerCase().split(/\s+/).filter(Boolean), conds), limit);
